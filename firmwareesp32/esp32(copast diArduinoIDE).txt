@@ -1,0 +1,178 @@
+// Arduino: baca 3 channel (RAW, FILTER, ADDER) -> kirim CSV + Hitung BPM dari A2
+
+// Pin definitions
+const uint8_t PIN_AD620  = A0;  // Raw signal from AD620
+const uint8_t PIN_FILTER = A1;  // Filtered signal
+const uint8_t PIN_ADDER  = A2;  // Envelope/Adder signal (untuk BPM)
+
+// ADC Configuration
+const float VREF = 5.0;         // Tegangan referensi Arduino (UNO/Nano)
+const int ADC_MAX = 1023;       // 10-bit ADC resolution
+
+// Sampling Configuration
+const unsigned long sampleIntervalUs = 2000; // 2000 us -> 500 Hz
+
+// --- KONFIGURASI BPM ---
+const float THRESHOLD_VOLTAGE = 0.6; // Nilai ambang batas (V) untuk deteksi detak
+const float HYSTERESIS_VOLTAGE = 0.5; // Nilai untuk mencegah bounce (harus < THRESHOLD)
+const unsigned long REFRACTORY_PERIOD_MS = 250; // Periode jeda minimal antar detak (ms)
+const int NUM_BEATS_TO_AVERAGE = 8; // Lebih banyak sampel untuk rata-rata lebih stabil
+const unsigned long BPM_TIMEOUT_MS = 3000; // Reset BPM jika tidak ada detak selama 3 detik
+
+// BPM Range Validation (untuk filter outlier)
+const int MIN_VALID_BPM = 40;  // BPM minimum yang valid
+const int MAX_VALID_BPM = 180; // BPM maksimum yang valid
+
+// --- VARIABEL GLOBAL UNTUK PERHITUNGAN BPM ---
+unsigned long lastBeatTime = 0;
+int BPM = 0;
+int beatCount = 0;
+unsigned long beatIntervals[NUM_BEATS_TO_AVERAGE]; // Array untuk menyimpan interval
+int intervalIndex = 0;
+bool beatDetected = false; // Flag untuk hysteresis
+float smoothedBPM = 0; // BPM dengan smoothing
+
+// Moving average filter
+const float BPM_ALPHA = 0.2; // Koefisien smoothing (0-1, makin kecil makin smooth)
+
+void setup() {
+  Serial.begin(115200);
+  analogReference(DEFAULT);     // Biasanya 5V untuk UNO/Nano
+  
+  // Stabilisasi ADC
+  delay(100);
+  
+  // Inisialisasi array interval
+  for (int i = 0; i < NUM_BEATS_TO_AVERAGE; i++) {
+    beatIntervals[i] = 0;
+  }
+  
+  // Header CSV
+  Serial.println("# PCG Monitor Started - 500 Hz");
+  Serial.println("RAW,FILTER,ENVELOPE,BPM");
+  delay(100);
+}
+
+void loop() {
+  static unsigned long lastSample = 0;
+  unsigned long now = micros();
+  
+  // Cek interval sampling
+  if (now - lastSample < sampleIntervalUs) {
+    return;
+  }
+  lastSample = now;
+
+  // Baca ADC dari 3 channel
+  int raw_AD620  = analogRead(PIN_AD620);
+  int raw_FILTER = analogRead(PIN_FILTER);
+  int raw_ADDER  = analogRead(PIN_ADDER);
+
+  // Konversi ke Volt (0..5V)
+  float v_AD620  = (raw_AD620  * VREF) / ADC_MAX;
+  float v_FILTER = (raw_FILTER * VREF) / ADC_MAX;
+  float v_ADDER  = (raw_ADDER  * VREF) / ADC_MAX;
+
+  // --- LOGIKA PERHITUNGAN BPM DENGAN HYSTERESIS ---
+  unsigned long currentTime = millis();
+
+  // Reset BPM jika timeout (tidak ada detak dalam waktu lama)
+  if (lastBeatTime > 0 && (currentTime - lastBeatTime > BPM_TIMEOUT_MS)) {
+    BPM = 0;
+    smoothedBPM = 0;
+    beatCount = 0;
+    for (int i = 0; i < NUM_BEATS_TO_AVERAGE; i++) {
+      beatIntervals[i] = 0;
+    }
+    intervalIndex = 0;
+    beatDetected = false;
+  }
+
+  // Deteksi detak dengan hysteresis untuk mencegah false trigger
+  if (!beatDetected && v_ADDER > THRESHOLD_VOLTAGE && 
+      (currentTime - lastBeatTime > REFRACTORY_PERIOD_MS)) {
+    
+    beatDetected = true; // Set flag
+    
+    // Hitung interval waktu sejak detak sebelumnya
+    unsigned long beatInterval = currentTime - lastBeatTime;
+    
+    // Abaikan detak pertama (karena lastBeatTime masih 0)
+    if (lastBeatTime > 0) {
+      // Validasi interval (filter outlier)
+      int instantBPM = 60000 / beatInterval;
+      
+      if (instantBPM >= MIN_VALID_BPM && instantBPM <= MAX_VALID_BPM) {
+        // Simpan interval valid ke dalam array circular buffer
+        beatIntervals[intervalIndex] = beatInterval;
+        intervalIndex = (intervalIndex + 1) % NUM_BEATS_TO_AVERAGE;
+        beatCount++;
+        
+        // Hitung BPM rata-rata setelah mendapatkan cukup sampel
+        if (beatCount >= NUM_BEATS_TO_AVERAGE) {
+          // Gunakan median filter untuk menghilangkan outlier
+          unsigned long sortedIntervals[NUM_BEATS_TO_AVERAGE];
+          memcpy(sortedIntervals, beatIntervals, sizeof(beatIntervals));
+          
+          // Simple bubble sort
+          for (int i = 0; i < NUM_BEATS_TO_AVERAGE - 1; i++) {
+            for (int j = 0; j < NUM_BEATS_TO_AVERAGE - i - 1; j++) {
+              if (sortedIntervals[j] > sortedIntervals[j + 1]) {
+                unsigned long temp = sortedIntervals[j];
+                sortedIntervals[j] = sortedIntervals[j + 1];
+                sortedIntervals[j + 1] = temp;
+              }
+            }
+          }
+          
+          // Ambil median (nilai tengah)
+          unsigned long medianInterval = sortedIntervals[NUM_BEATS_TO_AVERAGE / 2];
+          
+          if (medianInterval > 0) {
+            int newBPM = 60000 / medianInterval;
+            
+            // Exponential moving average untuk smoothing
+            if (smoothedBPM == 0) {
+              smoothedBPM = newBPM; // Inisialisasi pertama kali
+            } else {
+              smoothedBPM = (BPM_ALPHA * newBPM) + ((1 - BPM_ALPHA) * smoothedBPM);
+            }
+            
+            BPM = round(smoothedBPM);
+          }
+        } else {
+          // Belum cukup data, gunakan rata-rata sederhana
+          unsigned long sum = 0;
+          int count = min(beatCount, NUM_BEATS_TO_AVERAGE);
+          for (int i = 0; i < count; i++) {
+            if (beatIntervals[i] > 0) {
+              sum += beatIntervals[i];
+            }
+          }
+          if (count > 0) {
+            unsigned long avgInterval = sum / count;
+            BPM = 60000 / avgInterval;
+            smoothedBPM = BPM;
+          }
+        }
+      }
+    }
+    
+    // Update waktu detak terakhir
+    lastBeatTime = currentTime;
+  }
+  
+  // Reset flag ketika sinyal turun di bawah hysteresis threshold
+  if (beatDetected && v_ADDER < HYSTERESIS_VOLTAGE) {
+    beatDetected = false;
+  }
+
+  // Kirim data sebagai CSV: RAW,FILTER,ENVELOPE,BPM
+  Serial.print(v_AD620, 4);   // 4 desimal
+  Serial.print(",");
+  Serial.print(v_FILTER, 4);
+  Serial.print(",");
+  Serial.print(v_ADDER, 4);
+  Serial.print(",");
+  Serial.println(BPM); // Cetak nilai BPM yang terakhir dihitung
+}
